@@ -272,3 +272,118 @@ def test_jwt_and_api_key_share_ownership(monkeypatch):
         assert client.get(path, headers={"X-API-Key": "usk_other"}).status_code == 404
         assert client.get(path, headers=api).status_code == 401
         assert client.delete(path, headers=owner).status_code == 204
+
+
+@pytest.fixture
+def redirect(monkeypatch, client):
+    monkeypatch.setenv("REDIRECT_SERVICE_TOKEN", "redirect-test")
+
+    def send(code, body=None):
+        return client.post(
+            f"/internal/links/{code}/authorize",
+            json={} if body is None else body,
+            headers={"Authorization": "Bearer redirect-test"},
+        )
+
+    return send
+
+
+def test_authorize_password_and_priority(client, redirect):
+    item = create(client, password="test-secret", max_uses=1)
+    code = item["short_code"]
+    path = URL + "/" + item["id"]
+    missing = redirect(uuid4().hex)
+    assert missing.status_code == 404 and missing.json()["code"] == "link_not_found"
+    required = redirect(code)
+    assert (
+        required.status_code == 401 and required.json()["code"] == "password_required"
+    )
+    invalid = redirect(code, {"password": "wrong-input"})
+    assert invalid.status_code == 401 and invalid.json()["code"] == "password_invalid"
+    assert "wrong-input" not in invalid.text
+    assert client.get(path).json()["use_count"] == 0
+    success = redirect(code, {"password": "test-secret"})
+    assert success.status_code == 200
+    assert success.json() == {"link_id": item["id"], "original_url": TARGET}
+    gone = redirect(code)
+    assert gone.status_code == 410 and gone.json()["code"] == "link_limit_reached"
+    assert client.get(path).json()["use_count"] == 1
+    client.post(path + "/revoke")
+    assert redirect(code).json()["code"] == "link_revoked"
+    expired = create(client, password="secret", expires_at="2020-01-01T00:00:00Z")
+    assert redirect(expired["short_code"]).json()["code"] == "link_expired"
+    assert client.get(URL + "/" + expired["id"]).json()["use_count"] == 0
+
+
+def test_authorize_unlimited(client, redirect):
+    item = create(client, short_code="Ab" + uuid4().hex[:12])
+    assert redirect(item["short_code"].lower()).status_code == 404
+    for _ in range(3):
+        assert redirect(item["short_code"]).status_code == 200
+    assert client.get(URL + "/" + item["id"]).json()["use_count"] == 3
+
+
+def test_last_use_once(client, redirect):
+    item = create(client, max_uses=2)
+    code = item["short_code"]
+    assert redirect(code).status_code == 200
+    start = Barrier(10, timeout=10)
+
+    def attempt(_):
+        start.wait()
+        return redirect(code)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(attempt, range(10)))
+    assert sorted(r.status_code for r in results) == [200] + [410] * 9
+    assert all(
+        r.json()["code"] == "link_limit_reached"
+        for r in results
+        if r.status_code == 410
+    )
+    assert client.get(URL + "/" + item["id"]).json()["use_count"] == 2
+
+
+@pytest.mark.parametrize("change", ["revoke", "expire", "replace"])
+def test_policy_changed_during_password_check(monkeypatch, client, redirect, change):
+    from threading import Event
+
+    from app import authorize
+
+    item = create(client, password="correct")
+    path = URL + "/" + item["id"]
+    code = item["short_code"]
+    verified = Event()
+    resume = Event()
+    original = authorize.check_password
+
+    def pause_after_password(*args):
+        original(*args)
+        verified.set()
+        assert resume.wait(timeout=10)
+
+    monkeypatch.setattr(authorize, "check_password", pause_after_password)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(redirect, code, {"password": "correct"})
+        try:
+            assert verified.wait(timeout=10)
+            if change == "revoke":
+                assert client.post(path + "/revoke").status_code == 200
+                expected = (410, "link_revoked")
+            elif change == "expire":
+                assert (
+                    client.patch(
+                        path, json={"expires_at": "2020-01-01T00:00:00Z"}
+                    ).status_code
+                    == 200
+                )
+                expected = (410, "link_expired")
+            else:
+                assert client.delete(path).status_code == 204
+                path = URL + "/" + create(client, short_code=code)["id"]
+                expected = (404, "link_not_found")
+        finally:
+            resume.set()
+        result = pending.result()
+    assert (result.status_code, result.json()["code"]) == expected
+    assert client.get(path).json()["use_count"] == 0

@@ -55,6 +55,28 @@ PATCH меняет `title`, `max_uses` и срок действия. Перед�
 {"code":"validation_error","message":"Проверь поля формы.","fields":{"original_url":"Укажи абсолютный URL с http:// или https://."}}
 ```
 
+## Разрешение перехода для Redirect
+
+`POST /internal/links/{short_code}/authorize` вызывается только из внутренней сети. Не проксируйте `/internal/` на публичный домен. В общей Docker-сети, где Link доступен как `link`, задайте следующие параметры.
+
+| Сервис | Переменная | Значение |
+|---|---|---|
+| Link | `REDIRECT_SERVICE_TOKEN` | Отдельный случайный секрет для пары Redirect и Link |
+| Redirect | `INTERNAL_SERVICE_TOKEN` | То же значение, что у Link в `REDIRECT_SERVICE_TOKEN` |
+| Redirect | `LINK_SERVICE_URL` | `http://link:8000` |
+
+В самом Link переменная `INTERNAL_SERVICE_TOKEN` используется только для обращений к Auth. Для запроса к Link Redirect передаёт `Authorization: Bearer <INTERNAL_SERVICE_TOKEN>` и JSON `{}` при открытии или `{"password":"..."}` при отправке формы. Пользовательские JWT и API-ключи доступа к этому маршруту не дают.
+
+| HTTP | Ответ |
+|---|---|
+| 200 | `link_id` и `original_url`, одно использование учтено |
+| 401 | `unauthorized` для ошибки служебного токена, `password_required` для показа формы, `password_invalid` для неверного пароля |
+| 404 | `link_not_found` |
+| 410 | `link_revoked`, `link_expired` или `link_limit_reached` |
+| 422 | `validation_error` для неверного тела |
+
+Отзыв, срок и лимит проверяются до пароля. После проверки пароля Link блокирует исходную запись по UUID и повторно проверяет ограничения в PostgreSQL. Только успешный условный UPDATE увеличивает счётчик. Не повторяйте запрос автоматически при тайм-ауте, так как переход может быть уже учтён. События аналитики публикует Redirect.
+
 ## Локальный запуск
 
 Установите [uv](https://docs.astral.sh/uv/getting-started/installation/), затем из корня репозитория выполните:
