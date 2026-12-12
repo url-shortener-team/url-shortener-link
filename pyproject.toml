@@ -7,16 +7,18 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic",
     "argon2-cffi>=25.1.0",
+    "cryptography>=51.0.1",
     "fastapi",
+    "httpx2>=2.18.1",
     "psycopg[binary]",
     "pydantic>=2.14.4",
+    "pyjwt[crypto]>=2.15.1",
     "sqlalchemy",
     "uvicorn",
 ]
 
 [dependency-groups]
 dev = [
-    "httpx2",
     "pytest",
     "ruff",
 ]

@@ -1,10 +1,22 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import httpx2
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
 from app.errors import ApiError, api_error, server_error, validation_error
 from app.routes import router
 
-app = FastAPI(title="Link Service")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    with httpx2.Client(timeout=2.0, follow_redirects=False, trust_env=False) as client:
+        app.state.auth_client = client
+        yield
+
+
+app = FastAPI(title="Link Service", lifespan=lifespan)
 app.add_exception_handler(ApiError, api_error)
 app.add_exception_handler(RequestValidationError, validation_error)
 app.add_exception_handler(Exception, server_error)
