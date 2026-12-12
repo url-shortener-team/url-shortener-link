@@ -32,6 +32,7 @@ router = APIRouter(
             "model": ValidationErrorResponse,
             "description": "validation_error — ошибки по полям",
         },
+        503: {"model": Error, "description": "auth_unavailable"},
         500: {"model": Error, "description": "internal_error"},
     },
 )

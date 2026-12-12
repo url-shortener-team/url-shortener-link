@@ -1,13 +1,18 @@
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
+import httpx2
+import jwt
 import pytest
 from alembic import command
 from alembic.config import Config
 from argon2 import PasswordHasher
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Header
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -218,3 +223,52 @@ def test_failed_insert_rolls_back_reservation(client, monkeypatch):
         headers={"test-owner": str(uuid4())},
     )
     assert response.status_code == 201
+
+
+def test_jwt_and_api_key_share_ownership(monkeypatch):
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    monkeypatch.setenv("JWT_PUBLIC_KEY", pem.decode())
+    monkeypatch.setenv("JWT_ISSUER", "test-auth")
+    monkeypatch.setenv("JWT_AUDIENCE", "test-api")
+    monkeypatch.setenv("AUTH_SERVICE_URL", "http://auth-service:8000")
+    monkeypatch.setenv("INTERNAL_SERVICE_TOKEN", "test-service-secret")
+    now = int(time.time())
+    user_id = str(uuid4())
+    claims = {
+        "sub": user_id,
+        "iss": "test-auth",
+        "aud": "test-api",
+        "iat": now,
+        "exp": now + 900,
+    }
+    token = jwt.encode(claims, private, algorithm="RS256")
+    owner = {"Authorization": "Bearer " + token}
+    api = {"X-API-Key": "usk_example"}
+    responses = iter(
+        [
+            httpx2.Response(200, json={"user_id": user_id}),
+            httpx2.Response(200, json={"user_id": str(uuid4())}),
+            httpx2.Response(401),
+        ]
+    )
+    with (
+        TestClient(app) as client,
+        httpx2.Client(
+            transport=httpx2.MockTransport(lambda request: next(responses))
+        ) as mock,
+    ):
+        monkeypatch.setattr(app.state, "auth_client", mock)
+        created = client.post(URL, headers=owner, json={"original_url": TARGET})
+        assert created.status_code == 201
+        path = URL + "/" + created.json()["id"]
+        assert (
+            client.patch(path, headers=api, json={"title": "Updated"}).status_code
+            == 200
+        )
+        assert client.get(path, headers=owner).json()["title"] == "Updated"
+        assert client.get(path, headers={"X-API-Key": "usk_other"}).status_code == 404
+        assert client.get(path, headers=api).status_code == 401
+        assert client.delete(path, headers=owner).status_code == 204
