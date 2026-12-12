@@ -1,0 +1,220 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from threading import Barrier
+from uuid import UUID, uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from argon2 import PasswordHasher
+from fastapi import Header
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app import routes
+from app.auth import current_user_id
+from app.main import app
+from app.storage import engine, links, reservations
+
+URL = "/api/v1/links"
+TARGET = "https://example.org/a?b=1#c"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def database():
+    dsn = os.getenv("LINK_API_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Set LINK_API_TEST_DATABASE_URL to use a dedicated test database.")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("LINK_DATABASE_URL", dsn)
+        patch.setenv("LINK_PUBLIC_BASE_URL", "https://short.example/")
+        command.upgrade(Config("alembic.ini"), "head")
+        engine.cache_clear()
+        try:
+            yield
+        finally:
+            engine().dispose()
+            engine.cache_clear()
+
+
+@pytest.fixture
+def client(monkeypatch):
+    def owner(test_owner: UUID = Header()) -> UUID:
+        return test_owner
+
+    monkeypatch.setitem(app.dependency_overrides, current_user_id, owner)
+    with TestClient(app, headers={"test-owner": str(uuid4())}) as client:
+        yield client
+
+
+def create(client, **kwargs):
+    response = client.post(URL, json={"original_url": TARGET, **kwargs})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def test_create_edit_revoke_delete(client):
+    assert client.get(URL).json() == []
+    first = create(client)
+    assert first["has_password"] is False
+    code = uuid4().hex
+    item = create(
+        client,
+        short_code=code,
+        title="Docs",
+        password="test-secret",
+        ttl_seconds=600,
+        max_uses=10,
+    )
+    path = URL + "/" + item["id"]
+    assert item["original_url"] == TARGET
+    assert item["short_url"] == "https://short.example/" + code
+    assert (
+        item["has_password"] and "password" not in item and "password_hash" not in item
+    )
+    assert item["status"] == "active" and item["use_count"] == 0
+    assert datetime.fromisoformat(item["expires_at"]) - datetime.fromisoformat(
+        item["created_at"]
+    ) == timedelta(seconds=600)
+    with engine().connect() as conn:
+        hashed = conn.scalar(
+            select(links.c.password_hash).where(links.c.short_code == code)
+        )
+        assert hashed.startswith("$argon2id$") and PasswordHasher().verify(
+            hashed, "test-secret"
+        )
+    assert client.get(path).json() == item
+    assert client.get(URL).json() == [item, first]
+    for field in ("short_code", "password", "original_url", "user_id"):
+        assert client.patch(path, json={field: "invalid"}).status_code == 422
+    updated = client.patch(path, json={"title": "New"}).json()
+    assert updated == {**item, "title": "New"}
+    cleared = client.patch(
+        path, json={"title": None, "expires_at": None, "max_uses": None}
+    ).json()
+    assert cleared == {**item, "title": None, "expires_at": None, "max_uses": None}
+    revoked = client.post(path + "/revoke").json()
+    assert revoked["status"] == "revoked" and revoked["revoked_at"]
+    assert client.post(path + "/revoke").json() == revoked
+    assert client.patch(path, json={"title": "new"}).status_code == 409
+    deleted = client.delete(path)
+    assert deleted.status_code == 204 and not deleted.content
+    assert client.get(path).status_code == 404
+
+
+def test_ownership_and_reservation(client):
+    other = {"test-owner": str(uuid4())}
+    code = "Ab" + uuid4().hex[:12]
+    item = create(client, short_code=code)
+    path = URL + "/" + item["id"]
+    assert client.get(URL, headers=other).json() == []
+    for response in [
+        client.get(path, headers=other),
+        client.patch(path, headers=other, json={"title": "no"}),
+        client.post(path + "/revoke", headers=other),
+        client.delete(path, headers=other),
+    ]:
+        assert response.status_code == 404
+        assert response.json()["code"] == "link_not_found"
+    assert client.get(path).json() == item
+    create(client, short_code=code.lower())
+    payload = {"original_url": TARGET, "short_code": code}
+    assert client.post(URL, json=payload).status_code == 409
+    client.post(path + "/revoke")
+    assert client.post(URL, json=payload, headers=other).status_code == 409
+    assert client.delete(path).status_code == 204
+    conflict = client.post(URL, json=payload, headers=other)
+    assert (
+        conflict.status_code == 409 and conflict.json()["code"] == "short_code_conflict"
+    )
+    assert create(client, short_code=code)["id"] != item["id"]
+
+
+def test_expiration_and_limit(client):
+    expired = create(client, expires_at="2020-03-01T03:00:00+03:00")
+    assert (
+        expired["status"] == "expired"
+        and expired["expires_at"] == "2020-03-01T00:00:00Z"
+    )
+    assert (
+        client.patch(URL + "/" + expired["id"], json={"ttl_seconds": 3600}).status_code
+        == 409
+    )
+    item = create(client)
+    path = URL + "/" + item["id"]
+    with engine().begin() as conn:
+        conn.execute(
+            links.update().where(links.c.id == UUID(item["id"])).values(use_count=2)
+        )
+    assert client.patch(path, json={"max_uses": 1}).status_code == 422
+    assert client.patch(path, json={"max_uses": 2}).json()["status"] == "limit_reached"
+    assert client.patch(path, json={"max_uses": None}).status_code == 409
+    for card in (expired, item):
+        response = client.post(
+            URL,
+            json={"original_url": TARGET, "short_code": card["short_code"]},
+            headers={"test-owner": str(uuid4())},
+        )
+        assert response.status_code == 409
+
+
+def test_retry_generated_code(client, monkeypatch):
+    old = create(client)
+    new = uuid4().hex
+    codes = iter([old["short_code"], new])
+    monkeypatch.setattr(routes, "generate_code", lambda: next(codes))
+    assert create(client)["short_code"] == new
+
+
+def test_concurrent_reservations(client):
+    code = uuid4().hex
+    start = Barrier(8, timeout=10)
+
+    def attempt(owner):
+        start.wait()
+        return client.post(
+            URL,
+            json={"original_url": TARGET, "short_code": code},
+            headers={"test-owner": str(owner)},
+        ).status_code
+
+    owners = [uuid4() for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, owners))
+    assert sorted(results) == [201] + [409] * 7
+    winner = owners[results.index(201)]
+    with engine().connect() as conn:
+        for table in (links, reservations):
+            assert (
+                conn.execute(
+                    select(table.c.user_id).where(table.c.short_code == code)
+                ).scalar_one()
+                == winner
+            )
+
+
+def test_failed_insert_rolls_back_reservation(client, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    from app import storage
+
+    first = create(client)
+    code = uuid4().hex
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "uuid4", lambda: UUID(first["id"]))
+        with pytest.raises(IntegrityError, match="pk_links"):
+            create(client, short_code=code)
+    with engine().connect() as conn:
+        assert (
+            conn.scalar(
+                select(reservations.c.user_id).where(reservations.c.short_code == code)
+            )
+            is None
+        )
+    response = client.post(
+        URL,
+        json={"original_url": TARGET, "short_code": code},
+        headers={"test-owner": str(uuid4())},
+    )
+    assert response.status_code == 201
