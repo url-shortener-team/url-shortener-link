@@ -1,4 +1,5 @@
 import os
+from datetime import datetime
 from functools import lru_cache
 from uuid import UUID, uuid4
 
@@ -82,3 +83,33 @@ def try_create(
         .mappings()
         .one_or_none()
     )
+
+
+visits = sa.Table(
+    "link_visits",
+    metadata,
+    sa.Column("id", sa.Uuid, primary_key=True),
+    sa.Column("event_id", sa.Uuid, nullable=False, unique=True),
+    sa.Column("link_id", sa.Uuid, nullable=False),
+    sa.Column("visited_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+
+def record_visit(event_id: UUID, link_id: UUID, visited_at: datetime) -> None:
+    with engine().begin() as conn:
+        # Synchronize with physical deletion. A late event must never be attached
+        # to a new link that reused the same short code.
+        present = conn.scalar(
+            sa.select(links.c.id)
+            .where(links.c.id == link_id)
+            .with_for_update(read=True, key_share=True)
+        )
+        if present is None:
+            return
+        conn.execute(
+            insert(visits)
+            .values(
+                id=uuid4(), event_id=event_id, link_id=link_id, visited_at=visited_at
+            )
+            .on_conflict_do_nothing(index_elements=["event_id"])
+        )

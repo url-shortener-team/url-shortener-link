@@ -8,13 +8,15 @@ from fastapi.exceptions import RequestValidationError
 from app.authorize import router as internal_router
 from app.errors import ApiError, api_error, server_error, validation_error
 from app.routes import router
+from app.visit_consumer import visit_consumer
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     with httpx2.Client(timeout=2.0, follow_redirects=False, trust_env=False) as client:
         app.state.auth_client = client
-        yield
+        async with visit_consumer():
+            yield
 
 
 app = FastAPI(title="Link Service", lifespan=lifespan)
