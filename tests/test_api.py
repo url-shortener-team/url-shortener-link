@@ -19,15 +19,31 @@ def test_requires_authenticated_owner():
 
 def test_openapi():
     spec = app.openapi()
-    for path in (URL, URL + "/{id}", URL + "/{id}/revoke"):
+    for path in (URL, URL + "/{id}", URL + "/{id}/revoke", URL + "/{id}/analytics"):
         for operation in spec["paths"][path].values():
             schema = operation["responses"]["422"]["content"]["application/json"][
                 "schema"
             ]
             assert schema["$ref"].endswith("/ValidationErrorResponse")
+    analytics = spec["paths"][URL + "/{id}/analytics"]["get"]
+    period = next(p for p in analytics["parameters"] if p["name"] == "period")
+    assert period["in"] == "query" and period["schema"]["default"] == "7d"
+    assert period["schema"]["enum"] == ["7d", "30d", "all"]
     definitions = spec["components"]["schemas"]
     assert "fields" in definitions["ValidationErrorResponse"]["required"]
     assert "password_hash" not in definitions["LinkCard"]["properties"]
+
+
+def test_analytics_auth_and_period(monkeypatch):
+    path = f"{URL}/{uuid4()}/analytics"
+    with TestClient(app) as client:
+        assert client.get(path).status_code == 401
+        monkeypatch.setitem(app.dependency_overrides, current_user_id, lambda: uuid4())
+        for value in ("", "14d", "ALL"):
+            response = client.get(path, params={"period": value})
+            assert response.status_code == 422
+            assert response.json()["code"] == "validation_error"
+            assert set(response.json()["fields"]) == {"period"}
 
 
 @pytest.mark.parametrize(

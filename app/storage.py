@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import UTC, date, datetime, time
 from functools import lru_cache
 from uuid import UUID, uuid4
 
@@ -93,6 +93,22 @@ visits = sa.Table(
     sa.Column("link_id", sa.Uuid, nullable=False),
     sa.Column("visited_at", sa.DateTime(timezone=True), nullable=False),
 )
+
+
+def daily_visits(
+    conn: sa.Connection, link_id: UUID, start: date, end: date
+) -> dict[date, int]:
+    day = sa.cast(sa.func.timezone("UTC", visits.c.visited_at), sa.Date).label("day")
+    query = (
+        sa.select(day, sa.func.count())
+        .where(
+            visits.c.link_id == link_id,
+            visits.c.visited_at >= datetime.combine(start, time.min, UTC),
+            visits.c.visited_at < datetime.combine(end, time.min, UTC),
+        )
+        .group_by(day)
+    )
+    return {day: count for day, count in conn.execute(query)}
 
 
 def record_visit(event_id: UUID, link_id: UUID, visited_at: datetime) -> None:

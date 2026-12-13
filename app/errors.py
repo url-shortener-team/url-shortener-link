@@ -22,6 +22,7 @@ async def api_error(request: Request, exc: ApiError) -> JSONResponse:
 
 MESSAGES = {
     "id": "Нужен UUID ссылки.",
+    "period": "Выбери период 7d, 30d или all.",
     "short_code": "Используй от 3 до 32 латинских букв или цифр.",
     "original_url": "Укажи абсолютный URL с http:// или https://.",
     "expires_at": "Укажи дату и время ISO 8601 с часовым поясом.",

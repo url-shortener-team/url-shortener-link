@@ -1,7 +1,7 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -20,7 +20,7 @@ from sqlalchemy import select
 from app import routes
 from app.auth import current_user_id
 from app.main import app
-from app.storage import engine, links, reservations
+from app.storage import engine, links, record_visit, reservations
 
 URL = "/api/v1/links"
 TARGET = "https://example.org/a?b=1#c"
@@ -116,6 +116,7 @@ def test_ownership_and_reservation(client):
     assert client.get(URL, headers=other).json() == []
     for response in [
         client.get(path, headers=other),
+        client.get(path + "/analytics", headers=other),
         client.patch(path, headers=other, json={"title": "no"}),
         client.post(path + "/revoke", headers=other),
         client.delete(path, headers=other),
@@ -156,12 +157,85 @@ def test_expiration_and_limit(client):
     assert client.patch(path, json={"max_uses": 2}).json()["status"] == "limit_reached"
     assert client.patch(path, json={"max_uses": None}).status_code == 409
     for card in (expired, item):
+        assert client.get(f"{URL}/{card['id']}/analytics").status_code == 200
         response = client.post(
             URL,
             json={"original_url": TARGET, "short_code": card["short_code"]},
             headers={"test-owner": str(uuid4())},
         )
         assert response.status_code == 409
+
+
+def test_analytics_periods_and_utc_boundaries(client, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 1, 3, 12, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(routes, "datetime", Clock)
+    link_id = UUID(create(client)["id"])
+    path = f"{URL}/{link_id}/analytics"
+    with engine().begin() as conn:
+        conn.execute(
+            links.update()
+            .where(links.c.id == link_id)
+            .values(created_at=datetime(2025, 12, 4, 15, tzinfo=UTC), use_count=99)
+        )
+    for when in (
+        "2025-12-04T23:59:59.999Z",  # all only
+        "2025-12-05T00:00:00Z",  # first day of 30d
+        "2025-12-28T02:59:59.999+03:00",  # still December 27 UTC
+        "2025-12-28T03:00:00+03:00",  # first day of 7d
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T10:00:00Z",
+        "2026-01-04T00:00:00Z",  # next day excluded
+    ):
+        record_visit(uuid4(), link_id, datetime.fromisoformat(when))
+    record_visit(
+        uuid4(), UUID(create(client)["id"]), datetime(2026, 1, 3, 12, tzinfo=UTC)
+    )
+
+    week = client.get(path).json()
+    assert week == client.get(path + "?period=7d").json()
+    assert week == {
+        "period": "7d",
+        "total_visits": 3,
+        "days": [
+            {"date": "2025-12-28", "count": 1},
+            {"date": "2025-12-29", "count": 0},
+            {"date": "2025-12-30", "count": 0},
+            {"date": "2025-12-31", "count": 0},
+            {"date": "2026-01-01", "count": 0},
+            {"date": "2026-01-02", "count": 0},
+            {"date": "2026-01-03", "count": 2},
+        ],
+    }
+    month = client.get(path + "?period=30d").json()
+    assert month["period"] == "30d" and month["total_visits"] == 5
+    assert len(month["days"]) == 30
+    assert month["days"][0] == {"date": "2025-12-05", "count": 1}
+    assert month["days"][-7:] == week["days"]
+    history = client.get(path + "?period=all").json()
+    assert history["period"] == "all" and history["total_visits"] == 6
+    assert history["days"] == [{"date": "2025-12-04", "count": 1}, *month["days"]]
+    assert client.get(f"{URL}/{link_id}").json()["use_count"] == 99
+
+
+def test_analytics_survives_revoke_but_not_code_reuse(client):
+    item = create(client)
+    path = f"{URL}/{item['id']}"
+    empty = client.get(path + "/analytics").json()
+    assert empty["total_visits"] == 0 and len(empty["days"]) == 7
+    assert all(day["count"] == 0 for day in empty["days"])
+    record_visit(uuid4(), UUID(item["id"]), datetime.now(UTC))
+    assert client.post(path + "/revoke").status_code == 200
+    assert client.get(path + "/analytics?period=all").json()["total_visits"] == 1
+    assert client.delete(path).status_code == 204
+    missing = client.get(path + "/analytics")
+    assert missing.status_code == 404 and missing.json()["code"] == "link_not_found"
+    new = create(client, short_code=item["short_code"])
+    result = client.get(f"{URL}/{new['id']}/analytics?period=all").json()
+    assert result["total_visits"] == 0
 
 
 def test_retry_generated_code(client, monkeypatch):
@@ -250,6 +324,7 @@ def test_jwt_and_api_key_share_ownership(monkeypatch):
     responses = iter(
         [
             httpx2.Response(200, json={"user_id": user_id}),
+            httpx2.Response(200, json={"user_id": user_id}),
             httpx2.Response(200, json={"user_id": str(uuid4())}),
             httpx2.Response(401),
         ]
@@ -269,6 +344,9 @@ def test_jwt_and_api_key_share_ownership(monkeypatch):
             == 200
         )
         assert client.get(path, headers=owner).json()["title"] == "Updated"
+        stats = client.get(path + "/analytics", headers=owner)
+        assert stats.status_code == 200
+        assert client.get(path + "/analytics", headers=api).json() == stats.json()
         assert client.get(path, headers={"X-API-Key": "usk_other"}).status_code == 404
         assert client.get(path, headers=api).status_code == 401
         assert client.delete(path, headers=owner).status_code == 204
