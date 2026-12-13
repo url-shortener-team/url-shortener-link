@@ -121,6 +121,39 @@ docker run --rm -p 127.0.0.1:8000:8000 url-shortener-link
 Запуск миграции из образа: `docker run --rm --network <сеть-приложения> --env-file .env url-shortener-link alembic upgrade head`. В `LINK_DATABASE_URL` укажите адрес PostgreSQL, доступный из контейнера.
 
 
+## События переходов из RabbitMQ
+
+Link подписывается на события [Redirect v1](https://github.com/url-shortener-team/url-shortener-redirect/blob/1a6fb57/docs/contracts/visit-event.md) при старте FastAPI. Используйте один брокер и один vhost с Redirect. В окружении Link задайте `LINK_DATABASE_URL`, `RABBITMQ_HOST`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`. Значения по умолчанию для `RABBITMQ_PORT` и `RABBITMQ_VHOST` — `5672` и `/`. Без хоста RabbitMQ приложение запускается в режиме HTTP без сбора статистики. При заданном хосте нужны непустые учётные данные и адрес БД.
+
+1. Примените миграции и запустите Link. Обоим сервисам нужен доступ к durable topic exchange `link.events`. Link объявляет durable очередь `link-service.visits` и привязывает её по ключу `link.visited`.
+2. Перед первым переходом проверьте наличие очереди и подписчика в RabbitMQ. Без привязки ранние сообщения могут потеряться. Старт HTTP ждёт подписку до пяти секунд. Если брокер недоступен, Link продолжает подключаться в фоне с паузой в три секунды. Ответ `/health` проверяет только HTTP.
+3. Redirect отправляет JSON после разрешённого перехода. Link записывает `visited_at` из сообщения в UTC в `links.link_visits`. Поле `use_count` изменяет только `authorize`.
+
+Пример сообщения
+
+```json
+{"schema_version":1,"event_id":"01939f2c-7b1e-7cc4-9a51-3b2f4c8d9e10","link_id":"2f6b7c1e-3d4a-4f5b-8c9d-0e1f2a3b4c5d","visited_at":"2026-12-09T12:34:56.789Z"}
+```
+
+Link подтверждает доставку после завершения транзакции. Повторный `event_id` не создаёт вторую запись. Событие для отсутствующего UUID подтверждается без записи, чтобы не восстанавливать удалённую историю. Ограничения ссылки на момент обработки повторно не проверяются.
+
+При ошибке формата или БД Link делает до трёх попыток за одну доставку с паузами 0,25 и 1 с. Затем RabbitMQ направляет сообщение через `link-service.visits.dlx` в очередь `link-service.visits.dlq` для разбора. При обрыве связи до ACK возможна повторная доставка. Не подключайте к рабочей очереди тестовый экземпляр с другой БД.
+
+### Проверка очереди в Docker Compose
+
+Отдельный локальный стенд запускает PostgreSQL и RabbitMQ на случайных портах loopback. Нужны Docker Compose и uv. Запускайте из корня репозитория в PowerShell.
+
+```powershell
+docker compose -p link-visits-test -f compose.visits-test.yaml up -d --wait
+$pgPort = (docker compose -p link-visits-test -f compose.visits-test.yaml port postgres 5432).Split(':')[-1]
+$env:LINK_API_TEST_DATABASE_URL = "postgresql+psycopg://link_test:link_test@127.0.0.1:$pgPort/postgres"
+$env:LINK_TEST_RABBITMQ_PORT = (docker compose -p link-visits-test -f compose.visits-test.yaml port rabbitmq 5672).Split(':')[-1]
+uv run --locked pytest tests/test_visit_consumer.py tests/test_visits_rabbitmq.py
+docker compose -p link-visits-test -f compose.visits-test.yaml down -v
+```
+
+Тест применяет миграции и проверяет запись визита, повтор события, удалённую ссылку и DLQ. Используйте только выделенный тестовый стенд.
+
 ## Релизы и готовый Docker-образ
 
 GitHub Actions в `.github/workflows/ci.yml` проверяет заголовок PR. После слияния в `main` и успешных проверок скрипт `.github/scripts/versioning.py` определяет версию по заголовку и описанию PR, как в Auth Service.
