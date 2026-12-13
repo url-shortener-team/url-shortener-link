@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -17,6 +17,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 PositiveCount = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 Status = Literal["active", "revoked", "expired", "limit_reached"]
+AnalyticsPeriod = Literal["7d", "30d", "all"]
 http_url = TypeAdapter(AnyHttpUrl)
 
 
@@ -85,6 +86,17 @@ class LinkCard(BaseModel):
     use_count: int
     has_password: bool
     status: Status
+
+
+class VisitDay(BaseModel):
+    date: date
+    count: int = Field(ge=0)
+
+
+class LinkAnalytics(BaseModel):
+    period: AnalyticsPeriod
+    total_visits: int = Field(ge=0)
+    days: list[VisitDay]
 
 
 class Error(BaseModel):

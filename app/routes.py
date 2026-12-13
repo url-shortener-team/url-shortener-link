@@ -12,13 +12,16 @@ from app.auth import current_user_id
 from app.errors import ApiError, invalid
 from app.policy import hasher, status
 from app.schemas import (
+    AnalyticsPeriod,
     Error,
+    LinkAnalytics,
     LinkCard,
     LinkCreate,
     LinkSettings,
     ValidationErrorResponse,
+    VisitDay,
 )
-from app.storage import engine, links, owned, try_create
+from app.storage import daily_visits, engine, links, owned, try_create
 
 User = Annotated[UUID, Depends(current_user_id)]
 
@@ -147,6 +150,31 @@ def list_links(user: User) -> list[LinkCard]:
 def get_link(id: UUID, user: User) -> LinkCard:
     with engine().connect() as conn:
         return card(owned(conn, user, id), datetime.now(UTC))
+
+
+@router.get("/{id}/analytics", responses=NOT_FOUND)
+def get_analytics(
+    id: UUID, user: User, period: AnalyticsPeriod = "7d"
+) -> LinkAnalytics:
+    """Визиты по дням UTC, включая сегодня. Для all — с даты создания ссылки.
+
+    Доступно владельцу до удаления ссылки. Дни без переходов возвращаются с нулём.
+    """
+    with engine().connect() as conn:
+        link = owned(conn, user, id)
+        end = datetime.now(UTC).date() + timedelta(days=1)
+        if period == "all":
+            start = link.created_at.astimezone(UTC).date()
+        else:
+            start = end - timedelta(days=7 if period == "7d" else 30)
+        counts = daily_visits(conn, id, start, end)
+
+    dates = (start + timedelta(days=i) for i in range((end - start).days))
+    return LinkAnalytics(
+        period=period,
+        total_visits=sum(counts.values()),
+        days=[VisitDay(date=day, count=counts.get(day, 0)) for day in dates],
+    )
 
 
 @router.patch(
