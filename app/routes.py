@@ -9,6 +9,7 @@ import sqlalchemy as sa
 from fastapi import APIRouter, Depends
 
 from app.auth import current_user_id
+from app.cache import Cache
 from app.errors import ApiError, invalid
 from app.policy import hasher, status
 from app.schemas import (
@@ -98,7 +99,7 @@ def settings(body: LinkSettings, now: datetime) -> dict:
     status_code=201,
     responses={409: {"model": Error, "description": "short_code_conflict"}},
 )
-def create_link(body: LinkCreate, user: User) -> LinkCard:
+def create_link(body: LinkCreate, user: User, cache: Cache) -> LinkCard:
     """Создать ссылку. Срок задаётся через ttl_seconds или expires_at."""
     password_hash = (
         hasher.hash(body.password.get_secret_value())
@@ -120,7 +121,7 @@ def create_link(body: LinkCreate, user: User) -> LinkCard:
                 automatic=body.short_code is None,
             )
             if row is not None:
-                return card(row, now)
+                break
             if body.short_code is not None:
                 raise ApiError(
                     409,
@@ -129,9 +130,12 @@ def create_link(body: LinkCreate, user: User) -> LinkCard:
                         message="Этот короткий код недоступен. Выбери другой.",
                     ),
                 )
-        raise ApiError(
-            500, Error(code="internal_error", message="Не удалось подобрать код.")
-        )
+        else:
+            raise ApiError(
+                500, Error(code="internal_error", message="Не удалось подобрать код.")
+            )
+    cache.remember(row.short_code, row.id)
+    return card(row, now)
 
 
 @router.get("")
@@ -181,7 +185,7 @@ def get_analytics(
     "/{id}",
     responses={**NOT_FOUND, 409: {"model": Error, "description": "link_not_active"}},
 )
-def update_link(id: UUID, body: LinkSettings, user: User) -> LinkCard:
+def update_link(id: UUID, body: LinkSettings, user: User, cache: Cache) -> LinkCard:
     """Изменить активную ссылку. null снимает title, expires_at или max_uses."""
     with engine().begin() as conn:
         row = owned(conn, user, id, lock=True)
@@ -204,11 +208,13 @@ def update_link(id: UUID, body: LinkSettings, user: User) -> LinkCard:
                 .mappings()
                 .one()
             )
-        return card(row, now)
+    if changes:
+        cache.invalidate(row.short_code)
+    return card(row, now)
 
 
 @router.post("/{id}/revoke", responses=NOT_FOUND)
-def revoke_link(id: UUID, user: User) -> LinkCard:
+def revoke_link(id: UUID, user: User, cache: Cache) -> LinkCard:
     with engine().begin() as conn:
         row = owned(conn, user, id, lock=True)
         now = datetime.now(UTC)
@@ -223,11 +229,13 @@ def revoke_link(id: UUID, user: User) -> LinkCard:
                 .mappings()
                 .one()
             )
-        return card(row, now)
+    cache.invalidate(row.short_code)
+    return card(row, now)
 
 
 @router.delete("/{id}", status_code=204, responses=NOT_FOUND)
-def delete_link(id: UUID, user: User) -> None:
+def delete_link(id: UUID, user: User, cache: Cache) -> None:
     with engine().begin() as conn:
-        owned(conn, user, id, lock=True)
+        row = owned(conn, user, id, lock=True)
         conn.execute(links.delete().where(links.c.id == id))
+    cache.invalidate(row.short_code)

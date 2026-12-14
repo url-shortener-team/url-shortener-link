@@ -1,11 +1,12 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 
 import httpx2
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
 from app.authorize import router as internal_router
+from app.cache import LinkCache
 from app.errors import ApiError, api_error, server_error, validation_error
 from app.routes import router
 from app.visit_consumer import visit_consumer
@@ -15,7 +16,8 @@ from app.visit_consumer import visit_consumer
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     with httpx2.Client(timeout=2.0, follow_redirects=False, trust_env=False) as client:
         app.state.auth_client = client
-        async with visit_consumer():
+        async with aclosing(LinkCache()) as cache, visit_consumer():
+            app.state.link_cache = cache
             yield
 
 

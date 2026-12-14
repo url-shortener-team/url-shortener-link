@@ -101,6 +101,23 @@ PATCH меняет `title`, `max_uses` и срок действия. Перед�
 
 Отзыв, срок и лимит проверяются до пароля. После проверки пароля Link блокирует исходную запись по UUID и повторно проверяет ограничения в PostgreSQL. Только успешный условный UPDATE увеличивает счётчик. Не повторяйте запрос автоматически при тайм-ауте, так как переход может быть уже учтён. События аналитики публикует Redirect.
 
+## Кэш коротких кодов в Redis
+
+В общей сборке добавьте в `services.link.environment` настройки существующего Redis. Для стандартного порта хватает одной переменной.
+
+```yaml
+REDIS_HOST: redis
+REDIS_PORT: "6379"
+```
+
+Если Redis требует пароль, передайте `REDIS_PASSWORD` из окружения стенда. Для `link-migrate` эти параметры не нужны. Без `REDIS_HOST` Link работает напрямую с PostgreSQL. При ошибке Redis запрос продолжается через БД. На каждую команду кэша отводится 50 мс, включая поиск адреса, без повторных попыток в клиенте.
+
+Ключ `link:code:<short_code>` хранит только UUID на 5 минут. Срок кэша не определяет срок действия ссылки. Ключи ограничения попыток ввода пароля у Redirect имеют другой префикс.
+
+После создания ссылки Link сохраняет UUID. При попадании в кэш для ссылки без пароля можно сразу заблокировать строку по UUID и коду, пропустив предварительный запрос. При промахе или несовпадении Link ищет запись по коду и заполняет кэш после успешного перехода. После PATCH, отзыва или удаления Link удаляет ключ после фиксации транзакции.
+
+PostgreSQL остаётся источником адреса, правил доступа и счётчика. Даже если при сбое в кэше остался старый UUID, Link проверит код, пароль, отзыв, срок и лимит в БД. Только успешный переход увеличивает `use_count`.
+
 ## Локальный запуск
 
 Установите [uv](https://docs.astral.sh/uv/getting-started/installation/), затем из корня репозитория выполните:
@@ -163,20 +180,21 @@ Link подтверждает доставку после завершения �
 
 При ошибке формата или БД Link делает до трёх попыток за одну доставку с паузами 0,25 и 1 с. Затем RabbitMQ направляет сообщение через `link-service.visits.dlx` в очередь `link-service.visits.dlq` для разбора. При обрыве связи до ACK возможна повторная доставка. Не подключайте к рабочей очереди тестовый экземпляр с другой БД.
 
-### Проверка очереди в Docker Compose
+### Проверка очереди и кэша в Docker Compose
 
-Отдельный локальный стенд запускает PostgreSQL и RabbitMQ на случайных портах loopback. Нужны Docker Compose и uv. Запускайте из корня репозитория в PowerShell.
+Отдельный локальный стенд запускает PostgreSQL, Redis и RabbitMQ на случайных портах loopback. Нужны Docker Compose и uv. Запускайте из корня репозитория в PowerShell.
 
 ```powershell
 docker compose -p link-visits-test -f compose.visits-test.yaml up -d --wait
 $pgPort = (docker compose -p link-visits-test -f compose.visits-test.yaml port postgres 5432).Split(':')[-1]
 $env:LINK_API_TEST_DATABASE_URL = "postgresql+psycopg://link_test:link_test@127.0.0.1:$pgPort/postgres"
 $env:LINK_TEST_RABBITMQ_PORT = (docker compose -p link-visits-test -f compose.visits-test.yaml port rabbitmq 5672).Split(':')[-1]
-uv run --locked pytest tests/test_visit_consumer.py tests/test_visits_rabbitmq.py
+$env:LINK_TEST_REDIS_PORT = (docker compose -p link-visits-test -f compose.visits-test.yaml port redis 6379).Split(':')[-1]
+uv run --locked pytest tests/test_links_postgres.py tests/test_visit_consumer.py tests/test_visits_rabbitmq.py
 docker compose -p link-visits-test -f compose.visits-test.yaml down -v
 ```
 
-Тест применяет миграции и проверяет запись визита, повтор события, удалённую ссылку и DLQ. Используйте только выделенный тестовый стенд.
+Тесты применяют миграции и проверяют запись визитов, повтор события, удалённую ссылку, DLQ, инвалидацию кэша, устаревшие ключи, отказ Redis и конкурентные переходы. Используйте только выделенный тестовый стенд.
 
 ## Релизы и готовый Docker-образ
 

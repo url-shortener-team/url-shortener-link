@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from app.auth import unauthorized
+from app.cache import Cache
 from app.errors import ApiError
 from app.policy import hasher, status
 from app.schemas import Error, ValidationErrorResponse
@@ -89,6 +90,28 @@ def check_password(password_hash: str | None, password: SecretStr | None) -> Non
         ) from None
 
 
+def count_visit(conn: sa.Connection, link_id: UUID) -> AuthorizedLink:
+    """The caller holds the row lock and has checked the current password."""
+    c = links.c
+    updated = conn.execute(
+        links.update()
+        .where(
+            c.id == link_id,
+            c.revoked_at.is_(None),
+            sa.or_(c.expires_at.is_(None), c.expires_at > sa.func.clock_timestamp()),
+            sa.or_(c.max_uses.is_(None), c.use_count < c.max_uses),
+        )
+        .values(use_count=c.use_count + 1)
+        .returning(c.id, c.original_url)
+    ).one_or_none()
+    if updated is None:
+        # Only time can advance between the policy check and UPDATE under this lock.
+        raise ApiError(
+            410, Error(code="link_expired", message="Срок действия ссылки истёк.")
+        )
+    return AuthorizedLink(link_id=updated.id, original_url=updated.original_url)
+
+
 @router.post(
     "/{short_code}/authorize",
     responses={
@@ -105,7 +128,7 @@ def check_password(password_hash: str | None, password: SecretStr | None) -> Non
         500: {"model": Error, "description": "internal_error"},
     },
 )
-def authorize(short_code: str, body: AuthorizeRequest) -> AuthorizedLink:
+def authorize(short_code: str, body: AuthorizeRequest, cache: Cache) -> AuthorizedLink:
     """Разрешить один переход для Redirect. Повторный вызов расходует ещё одно использование."""
     if not re.fullmatch(r"[a-zA-Z0-9]{3,32}", short_code):
         raise ApiError(404, Error(code="link_not_found", message="Ссылка не найдена."))
@@ -118,13 +141,24 @@ def authorize(short_code: str, body: AuthorizeRequest) -> AuthorizedLink:
         c.use_count,
         c.max_uses,
         sa.func.clock_timestamp().label("checked_at"),
-    )
-    with engine().connect() as conn:
-        initial = (
-            conn.execute(policy.where(c.short_code == short_code))
-            .mappings()
-            .one_or_none()
-        )
+    ).where(c.short_code == short_code)
+    cached_id = cache.lookup(short_code)
+    initial = None
+    if cached_id is not None:
+        # A cached UUID is only a hint. Match both code and UUID under lock.
+        with engine().begin() as conn:
+            initial = (
+                conn.execute(policy.where(c.id == cached_id).with_for_update())
+                .mappings()
+                .one_or_none()
+            )
+            if initial is not None and initial.password_hash is None:
+                check_policy(initial)
+                return count_visit(conn, initial.id)
+
+    if initial is None:
+        with engine().connect() as conn:
+            initial = conn.execute(policy).mappings().one_or_none()
     initial = check_policy(initial)
     # Argon2 must not hold a connection or block a concurrent revoke.
     check_password(initial.password_hash, body.password)
@@ -142,22 +176,7 @@ def authorize(short_code: str, body: AuthorizeRequest) -> AuthorizedLink:
             raise ApiError(
                 401, Error(code="password_invalid", message="Пароль изменился.")
             )
-        updated = conn.execute(
-            links.update()
-            .where(
-                c.id == initial.id,
-                c.revoked_at.is_(None),
-                sa.or_(
-                    c.expires_at.is_(None), c.expires_at > sa.func.clock_timestamp()
-                ),
-                sa.or_(c.max_uses.is_(None), c.use_count < c.max_uses),
-            )
-            .values(use_count=c.use_count + 1)
-            .returning(c.id, c.original_url)
-        ).one_or_none()
-        if updated is None:
-            # Only time can advance between the policy check and UPDATE under this lock.
-            raise ApiError(
-                410, Error(code="link_expired", message="Срок действия ссылки истёк.")
-            )
-        return AuthorizedLink(link_id=updated.id, original_url=updated.original_url)
+        result = count_visit(conn, current.id)
+    if cached_id != result.link_id:
+        cache.remember(short_code, result.link_id)
+    return result
