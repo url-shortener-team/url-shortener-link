@@ -1,8 +1,10 @@
+import asyncio
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx2
@@ -15,6 +17,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Header
 from fastapi.testclient import TestClient
+from redis import Redis
+from redis.exceptions import TimeoutError as RedisTimeout
 from sqlalchemy import select
 
 from app import routes
@@ -34,6 +38,11 @@ def database():
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("LINK_DATABASE_URL", dsn)
         patch.setenv("LINK_PUBLIC_BASE_URL", "https://short.example/")
+        patch.delenv("REDIS_HOST", raising=False)
+        if port := os.getenv("LINK_TEST_REDIS_PORT"):
+            patch.setenv("REDIS_HOST", "127.0.0.1")
+            patch.setenv("REDIS_PORT", port)
+            patch.delenv("REDIS_PASSWORD", raising=False)
         command.upgrade(Config("alembic.ini"), "head")
         engine.cache_clear()
         try:
@@ -364,6 +373,100 @@ def redirect(monkeypatch, client):
         )
 
     return send
+
+
+@pytest.fixture
+def redis_server():
+    port = os.getenv("LINK_TEST_REDIS_PORT")
+    if not port:
+        pytest.skip("Set LINK_TEST_REDIS_PORT for the isolated Redis instance.")
+    with Redis(host="127.0.0.1", port=int(port), decode_responses=True) as server:
+        yield server
+
+
+def test_cache_lifecycle(client, redirect, redis_server):
+    item = create(client, short_code="Ab" + uuid4().hex[:12])
+    code = item["short_code"]
+    path = URL + "/" + item["id"]
+    key = "link:code:" + code
+    assert redis_server.get(key) == item["id"]
+    assert 0 < redis_server.ttl(key) <= 300
+    assert client.patch(path, json={"max_uses": 2}).status_code == 200
+    assert not redis_server.exists(key)
+    assert redirect(code).status_code == 200
+    assert redis_server.get(key) == item["id"]
+    assert redirect(code).status_code == 200
+    assert redirect(code).json()["code"] == "link_limit_reached"
+    assert client.delete(path).status_code == 204
+    assert not redis_server.exists(key)
+
+
+@pytest.mark.parametrize("reason", ["revoked", "expired"])
+def test_stale_cache_cannot_allow_visit(client, redirect, redis_server, reason):
+    item = create(client)
+    code = item["short_code"]
+    path = URL + "/" + item["id"]
+    key = "link:code:" + code
+    old = redis_server.get(key)
+    assert old == item["id"]
+    if reason == "revoked":
+        assert client.post(path + "/revoke").status_code == 200
+    else:
+        assert (
+            client.patch(path, json={"expires_at": "2020-01-01T00:00:00Z"}).status_code
+            == 200
+        )
+    assert not redis_server.exists(key)
+    # Simulate a delayed cache write arriving after invalidation.
+    redis_server.set(key, old, ex=60)
+    response = redirect(code)
+    assert response.status_code == 410 and response.json()["code"] == "link_" + reason
+    assert client.get(path).json()["use_count"] == 0
+
+
+def test_stale_id_after_reuse_and_wrong_code(client, redirect, redis_server):
+    old = create(client)
+    code = old["short_code"]
+    key = "link:code:" + code
+    assert client.delete(URL + "/" + old["id"]).status_code == 204
+    redis_server.set(key, old["id"], ex=60)
+    assert redirect(code).status_code == 404
+    new = create(client, short_code=code, password="locked")
+    other = create(client)
+    for wrong_id in (old["id"], other["id"], "broken"):
+        redis_server.set(key, wrong_id, ex=60)
+        assert redirect(code).json()["code"] == "password_required"
+    assert client.get(URL + "/" + other["id"]).json()["use_count"] == 0
+    assert client.get(URL + "/" + new["id"]).json()["use_count"] == 0
+    assert redirect(code, {"password": "locked"}).json()["link_id"] == new["id"]
+    assert redis_server.get(key) == new["id"]
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_redis_timeout_falls_back_to_database(
+    monkeypatch, client, redirect, caplog, slow
+):
+    async def timeout(*args, **kwargs):
+        if slow:
+            await asyncio.sleep(2)
+            pytest.fail("The Redis deadline was not enforced")
+        raise RedisTimeout("sensitive-data")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            app.state.link_cache, "client", SimpleNamespace(execute_command=timeout)
+        )
+        item = create(client, max_uses=1)
+        code = item["short_code"]
+        path = URL + "/" + item["id"]
+        assert redirect(code).status_code == 200
+        assert redirect(code).json()["code"] == "link_limit_reached"
+        assert client.post(path + "/revoke").status_code == 200
+        assert redirect(code).json()["code"] == "link_revoked"
+        assert client.delete(path).status_code == 204
+        assert redirect(code).status_code == 404
+    assert "cache GET failed" in caplog.text
+    assert "sensitive-data" not in caplog.text
 
 
 def test_authorize_password_and_priority(client, redirect):
