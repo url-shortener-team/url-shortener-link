@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 
+import anyio
 import httpx2
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -16,6 +17,7 @@ from app.visit_consumer import visit_consumer
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     with httpx2.Client(timeout=2.0, follow_redirects=False, trust_env=False) as client:
         app.state.auth_client = client
+        app.state.unlock_slots = anyio.Semaphore(2)
         async with aclosing(LinkCache()) as cache, visit_consumer():
             app.state.link_cache = cache
             yield

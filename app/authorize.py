@@ -1,12 +1,15 @@
 import os
 import re
 import secrets
+from dataclasses import dataclass
+from time import monotonic
 from typing import Annotated
 from uuid import UUID
 
+import anyio
 import sqlalchemy as sa
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Depends, Request, Security
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 from pydantic.json_schema import SkipJsonSchema
@@ -19,9 +22,10 @@ from app.schemas import Error, ValidationErrorResponse
 from app.storage import engine, links
 
 service_bearer = HTTPBearer(auto_error=False, scheme_name="RedirectService")
+AUTHORIZE_SECONDS = 0.85  # Leave room for commit and delivery within Redirect's 1 s.
 
 
-def require_redirect(
+async def require_redirect(
     request: Request,
     credentials: Annotated[
         HTTPAuthorizationCredentials | None, Security(service_bearer)
@@ -90,8 +94,33 @@ def check_password(password_hash: str | None, password: SecretStr | None) -> Non
         ) from None
 
 
-def count_visit(conn: sa.Connection, link_id: UUID) -> AuthorizedLink:
+def unavailable() -> ApiError:
+    return ApiError(
+        503, Error(code="authorize_unavailable", message="Сервис временно недоступен.")
+    )
+
+
+@dataclass(frozen=True)
+class VisitBudget:
+    request: Request
+    deadline: float
+
+    def check_time(self) -> None:
+        if monotonic() >= self.deadline:
+            raise unavailable()
+
+    def before_commit(self) -> None:
+        # A disconnect or timeout here must roll back even a completed UPDATE.
+        if anyio.from_thread.run(self.request.is_disconnected):
+            raise unavailable()
+        self.check_time()
+
+
+def count_visit(
+    conn: sa.Connection, link_id: UUID, budget: VisitBudget
+) -> AuthorizedLink:
     """The caller holds the row lock and has checked the current password."""
+    budget.check_time()
     c = links.c
     updated = conn.execute(
         links.update()
@@ -109,7 +138,9 @@ def count_visit(conn: sa.Connection, link_id: UUID) -> AuthorizedLink:
         raise ApiError(
             410, Error(code="link_expired", message="Срок действия ссылки истёк.")
         )
-    return AuthorizedLink(link_id=updated.id, original_url=updated.original_url)
+    result = AuthorizedLink(link_id=updated.id, original_url=updated.original_url)
+    budget.before_commit()
+    return result
 
 
 @router.post(
@@ -126,12 +157,50 @@ def count_visit(conn: sa.Connection, link_id: UUID) -> AuthorizedLink:
         },
         422: {"model": ValidationErrorResponse, "description": "validation_error"},
         500: {"model": Error, "description": "internal_error"},
+        503: {"model": Error, "description": "authorize_unavailable"},
     },
 )
-def authorize(short_code: str, body: AuthorizeRequest, cache: Cache) -> AuthorizedLink:
+async def authorize(
+    short_code: str,
+    body: AuthorizeRequest,
+    cache: Cache,
+    request: Request,
+    background: BackgroundTasks,
+) -> AuthorizedLink:
     """Разрешить один переход для Redirect. Повторный вызов расходует ещё одно использование."""
     if not re.fullmatch(r"[a-zA-Z0-9]{3,32}", short_code):
         raise ApiError(404, Error(code="link_not_found", message="Ссылка не найдена."))
+    budget = VisitBudget(request, monotonic() + AUTHORIZE_SECONDS)
+    if body.password is None:
+        return await anyio.to_thread.run_sync(
+            decide, short_code, body, cache, budget, background
+        )
+
+    # Queue before the first DB read. Earlier unlocks may exhaust the limit,
+    # so queued requests can skip Argon2 without tying up worker threads.
+    slots = request.app.state.unlock_slots
+    with anyio.move_on_after(AUTHORIZE_SECONDS) as scope:
+        await slots.acquire()
+    if scope.cancelled_caught:
+        raise unavailable()
+    try:
+        if await request.is_disconnected():
+            raise unavailable()
+        return await anyio.to_thread.run_sync(
+            decide, short_code, body, cache, budget, background
+        )
+    finally:
+        slots.release()
+
+
+def decide(
+    short_code: str,
+    body: AuthorizeRequest,
+    cache: Cache,
+    budget: VisitBudget,
+    background: BackgroundTasks,
+) -> AuthorizedLink:
+    budget.check_time()
     c = links.c
     policy = sa.select(
         c.id,
@@ -154,14 +223,16 @@ def authorize(short_code: str, body: AuthorizeRequest, cache: Cache) -> Authoriz
             )
             if initial is not None and initial.password_hash is None:
                 check_policy(initial)
-                return count_visit(conn, initial.id)
+                return count_visit(conn, initial.id, budget)
 
     if initial is None:
         with engine().connect() as conn:
             initial = conn.execute(policy).mappings().one_or_none()
     initial = check_policy(initial)
     # Argon2 must not hold a connection or block a concurrent revoke.
+    budget.check_time()
     check_password(initial.password_hash, body.password)
+    budget.check_time()
 
     with engine().begin() as conn:
         # The owner may have deleted and recreated the same code during verification.
@@ -176,7 +247,7 @@ def authorize(short_code: str, body: AuthorizeRequest, cache: Cache) -> Authoriz
             raise ApiError(
                 401, Error(code="password_invalid", message="Пароль изменился.")
             )
-        result = count_visit(conn, current.id)
+        result = count_visit(conn, current.id, budget)
     if cached_id != result.link_id:
-        cache.remember(short_code, result.link_id)
+        background.add_task(cache.remember, short_code, result.link_id)
     return result
