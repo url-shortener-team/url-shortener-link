@@ -504,6 +504,65 @@ def test_authorize_unlimited(client, redirect):
     assert client.get(URL + "/" + item["id"]).json()["use_count"] == 3
 
 
+@pytest.mark.parametrize("reason", ["disconnect", "deadline"])
+def test_rollback_before_commit(client, redirect, monkeypatch, reason):
+    from app import authorize
+
+    item = create(client, max_uses=1)
+    now = 0.0
+
+    async def check_connection(self):
+        nonlocal now
+        # A plain visit checks the connection after UPDATE, before COMMIT.
+        now = authorize.AUTHORIZE_SECONDS
+        return reason == "disconnect"
+
+    with monkeypatch.context() as patch:
+        if reason == "deadline":
+            patch.setattr(authorize, "monotonic", lambda: now)
+        patch.setattr(authorize.Request, "is_disconnected", check_connection)
+        response = redirect(item["short_code"])
+    assert response.status_code == 503
+    assert response.json()["code"] == "authorize_unavailable"
+    assert client.get(URL + "/" + item["id"]).json()["use_count"] == 0
+    assert redirect(item["short_code"]).status_code == 200
+
+
+def test_expired_password_check(client, redirect, monkeypatch):
+    from app import authorize
+
+    item = create(client, password="correct", max_uses=1)
+    now = 0.0
+    original = authorize.check_password
+
+    def slow_check(*args):
+        nonlocal now
+        original(*args)
+        now = authorize.AUTHORIZE_SECONDS + 1
+
+    monkeypatch.setattr(authorize, "monotonic", lambda: now)
+    monkeypatch.setattr(authorize, "check_password", slow_check)
+    assert redirect(item["short_code"], {"password": "correct"}).status_code == 503
+    assert client.get(URL + "/" + item["id"]).json()["use_count"] == 0
+
+
+def test_busy_unlock_slots_do_not_block_plain_visits(client, redirect, monkeypatch):
+    import anyio
+
+    from app import authorize
+
+    locked = create(client, password="correct")
+    plain = create(client)
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state, "unlock_slots", anyio.Semaphore(0))
+        patch.setattr(authorize, "AUTHORIZE_SECONDS", 0.1)
+        assert (
+            redirect(locked["short_code"], {"password": "correct"}).status_code == 503
+        )
+        assert redirect(plain["short_code"]).status_code == 200
+    assert client.get(URL + "/" + locked["id"]).json()["use_count"] == 0
+
+
 def test_last_use_once(client, redirect):
     item = create(client, max_uses=2)
     code = item["short_code"]
